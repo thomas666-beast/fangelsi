@@ -1575,4 +1575,4 @@ Planned or under consideration, in rough priority order:
 ## License and contributing
 MIT
 
-As the project owner, If you prefer a different name, Choose and do ndot forget to mention my project name `fangelsi`, and add a license file for your project before publishing (MIT, BSD-2-Clause or ISC are common choices for small tools). When reporting a problem, include the output of `fangelsi doctor`, `fangelsi info NAME`, `fangelsi logs NAME`, your kernel version (`uname -r`) and util-linux version (`unshare --version`).
+As the project owner, If you prefer a different name, Choose and do not forget to mention my project name `fangelsi`, and add a license file for your project before publishing (MIT, BSD-2-Clause or ISC are common choices for small tools). When reporting a problem, include the output of `fangelsi doctor`, `fangelsi info NAME`, `fangelsi logs NAME`, your kernel version (`uname -r`) and util-linux version (`unshare --version`).
