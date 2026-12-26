@@ -1259,9 +1259,20 @@ EOS
     exit 1;
 }
 
+# ---------- inherited file descriptors ----------
+sub close_stray_fds {
+    opendir(my $dh, '/proc/self/fd') or return;
+    my @fds = grep { /^\d+$/ && $_ > 2 } readdir $dh;
+    closedir $dh;
+    my $n = 0;
+    for my $fd (@fds) { $n++ if POSIX::close($fd) }
+    warn "$NAME: closed $n inherited file descriptor(s)\n" if $n;
+}
+
 # ---------- main ----------
 $| = 1;
 $< == 0 or do { print STDERR "$NAME: run as root\n"; exit 1 };
+close_stray_fds();
 my ($cmd, @args) = @ARGV;
 defined $cmd or usage();
 my %dispatch = (

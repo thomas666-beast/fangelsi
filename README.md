@@ -1,10 +1,10 @@
 # Fangelsi
 
-**FreeBSD-style jails for Linux, built on Alpine, in one Perl file.**
+**FreeBSD-style jails for Linux, built on Alpine, in one small Rust binary.**
 
 Fangelsi (Icelandic for "prison") gives you lightweight, isolated Alpine Linux environments that behave like FreeBSD jails: each one has its own root filesystem, its own IP address, its own firewall rules, resource limits, and a service that starts and stops with it. You describe a jail in a small text file, run one command, and your Go, Python, Rust, Node or plain-shell service runs inside it, separated from the host and from the other jails.
 
-It is a single file, `fangelsi`, written in Perl using **only core modules**. There is nothing to install from CPAN, no daemon you must keep running (except an optional supervisor), and no container runtime.
+It is a single static binary written in Rust with **no third-party crates**: only the standard library and a handful of libc functions. There is nothing to download at build time, no daemon you must keep running (except an optional supervisor), and no container runtime.
 
 > **Status.** Fangelsi is a young, hand-written tool. The parts that have been exercised on a real machine (Parrot Linux) are listed in [Status and testing](#status-and-testing). Read [Security model](#security-model-and-honest-limits) before putting anything sensitive in a jail.
 
@@ -58,7 +58,7 @@ It is a single file, `fangelsi`, written in Perl using **only core modules**. Th
 
 ### Design goals
 
-- **One file, core Perl only.** You can read it in an afternoon, copy it to a server, and run it.
+- **No dependencies.** `cargo build --release` needs nothing from the network, the result is one binary you can copy to a server, and the code is small enough to read in an afternoon.
 - **Secure by default, open by choice.** Everything restrictive is on by default or one setting away, and almost every restriction can be loosened for a specific jail. The goal is "let the user do what they want inside the jail", not to guess what they should be allowed to do.
 - **Explicit over magic.** State lives in plain files under `/var/fangelsi`. There is no database and no hidden daemon state.
 
@@ -132,20 +132,33 @@ sudo ./fangelsi doctor
 
 It prints `ok` or `MISSING` for each requirement and exits non-zero if something essential is missing.
 
-### Perl
+### Building (only on the machine that compiles it)
 
-Any reasonably modern Perl 5 (5.14 or newer; the code uses the `s///r` flag). Only core modules are used: `File::Path`, `File::Find`, `Getopt::Long`, `Digest::SHA`, `POSIX`, `Cwd`, and `IO::Socket::INET` (for TCP health checks).
+- **Rust 1.73 or newer** (`rustc` and `cargo`, for example from [rustup](https://rustup.rs)).
+- No crates are downloaded: `Cargo.toml` has an empty `[dependencies]` section.
+
+The finished binary needs no Rust toolchain on the machine where it runs.
 
 ---
 
 ## Installation
 
-### Try it in place
+### Build it
 
 ```sh
-cd /path/to/fangelsi
-chmod +x fangelsi
+cd fangelsi-rs
+cargo build --release
+cp target/release/fangelsi ./fangelsi      # optional: the examples below use ./fangelsi
 sudo ./fangelsi doctor
+```
+
+To run the unit tests (config parsing, validation, SHA-256, seccomp filter generation): `cargo test`.
+
+For a fully static binary that runs on any Linux of the same CPU architecture:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 ### Install system-wide
@@ -154,12 +167,12 @@ sudo ./fangelsi doctor
 sudo ./fangelsi install
 ```
 
-This copies the script to `/usr/local/bin/fangelsi` and installs a boot service:
+This copies the binary to `/usr/local/bin/fangelsi` and installs a boot service:
 
 - **systemd** (detected via `/run/systemd/system`): writes `/etc/systemd/system/fangelsi.service` and enables it. The unit runs `fangelsi boot` (start autostart jails), then `fangelsi supervise` (restart and health watching), and runs `fangelsi shutdown` on stop.
 - **OpenRC** (otherwise): writes `/etc/init.d/fangelsi` and adds it to the default runlevel.
 
-Run `sudo ./fangelsi install` again after upgrading the script; it rewrites the files.
+Run `sudo ./fangelsi install` again after upgrading the binary; it rewrites the files.
 
 ### Where files live
 
@@ -890,7 +903,7 @@ seccomp = default      # or strict, or off
 
 How it works:
 
-- Fangelsi generates a classic-BPF filter in Perl (checking the CPU architecture first, and on x86_64 also rejecting the x32 syscall range) and writes it to `jails/NAME/seccomp.bpf`.
+- Fangelsi generates a classic-BPF filter itself (checking the CPU architecture first, and on x86_64 also rejecting the x32 syscall range) and writes it to `jails/NAME/seccomp.bpf`.
 - The jail is started through `setpriv --seccomp-filter FILE`, after the namespaces are created, so the filter covers the jail's PID 1 and everything it starts.
 - `no_new_privs` is also set: setuid binaries and file capabilities inside the jail cannot raise privileges.
 
@@ -1236,6 +1249,10 @@ This section is for people who want to audit, debug or extend Fangelsi.
 | `inner.sh` | The script run inside the new namespaces (generated at start). |
 | `seccomp.bpf` | The generated seccomp filter (when enabled). |
 
+### Inherited file descriptors
+
+At startup the program closes every file descriptor above 2 that it inherited from its parent, so nothing from the launching shell can leak into a jail. If any were closed, a one-line warning is printed.
+
 ### The start sequence
 
 `fangelsi start NAME` does, in order:
@@ -1288,13 +1305,25 @@ They run `nsenter -t JAILPID -U -S UID -G GID -n -m -u -i -p -r -w`, joining the
 
 Every setting is validated whenever a template is loaded, a jail is created, `set` or `edit` changes it, and a jail starts. Names and paths that end up in shell scripts are restricted to safe characters or shell-quoted. `cmd` and `env` values are single-quoted into the start script.
 
-### Code layout of the script
+### Code layout
 
-Top to bottom: constants and key tables, helpers, INI parsing, config load/save/validate, firewall and network, cgroups, Alpine base download, users, templates, seccomp generation, jail runtime (`inner_script`, `do_start`), commands (`cmd_*`), supervisor, install, doctor, usage, dispatch table. Adding a command means writing `cmd_foo` and adding one line to `%dispatch` and `usage`.
+| File | Contents |
+|---|---|
+| `src/main.rs` | Entry point, root check, closing of inherited descriptors, the `bail!` and `sv!` helper macros |
+| `src/util.rs` | Constants, error type, file and process helpers, libc declarations, cgroup writes |
+| `src/config.rs` | `Conf` struct, INI parser, setters, validation, templates, load/save of `jail.conf` |
+| `src/net.rs` | Bridge, NAT, port forwards, firewall generation and loading |
+| `src/runtime.rs` | Alpine base download, users, generated scripts, `do_start`, build steps |
+| `src/seccomp.rs` | Classic-BPF seccomp filter generator |
+| `src/commands.rs` | Every CLI command, option parsing, usage text |
+| `src/supervisor.rs` | Restart policy and health checks |
+| `src/sha256.rs` | Minimal SHA-256 for template drift detection |
+
+Adding a command means writing a function in `commands.rs` and adding one line to `dispatch` and to the usage text.
 
 ### Changing constants
 
-The subnet (`$SUBNET = '10.10.0'`), bridge name, UID base (`$UIDBASE = 100000`), and Alpine mirror are variables at the top of the script. Change them **before** creating jails; existing jails keep their stored IPs and file ownership.
+The subnet (`SUBNET = "10.10.0"`), bridge name, UID base (`UIDBASE = 100000`), and Alpine mirror are constants at the top of `src/util.rs`. Change them **before** creating jails; existing jails keep their stored IPs and file ownership.
 
 ---
 
@@ -1441,12 +1470,20 @@ It should on any recent distribution that meets the requirements. The author run
 **Where do I put secrets?**
 Do not put secrets in templates or `env` lines in files you commit. Use the per-jail `config/` overlay or a volume, with restrictive permissions, and keep it out of version control.
 
-**Why Perl?**
-It is on virtually every Linux system, core modules are enough, and a single readable script is easy to audit and copy.
+**Why Rust?**
+It produces a single static binary, catches whole classes of bugs at compile time, opens files close-on-exec by default, and can call system interfaces directly. The port deliberately keeps the standard-library-only approach.
+
+**Does the Rust version still call external programs?**
+Yes, in this version: `ip`, `iptables`, `unshare`, `nsenter`, `setpriv`, `tar`, `cp`, `chown`, `pgrep`, `curl`/`wget`. Behavior and the on-disk format are identical to the original Perl version, so the two can manage the same jails. Replacing those calls with direct system calls is a planned step (see the roadmap).
+
+**Why does the supervisor reap child processes?**
+Each jail is started through a launcher process. The supervisor collects the exit status of launchers whose jails have died, so no zombie processes accumulate.
 
 ---
 
 ## Status and testing
+
+> **Rust port.** This README describes the Rust version. It compiles with `cargo build --release`, and the bundled self-test (`tests/selftest.sh`, 25 checks) passes on Parrot Linux. The first run found one bug, a wrong `--mount-proc` argument, which is fixed. Everything not listed under "confirmed" below is still untested.
 
 Fangelsi was developed and exercised step by step on Parrot Linux. What has been **confirmed working** on a real machine:
 
@@ -1456,9 +1493,10 @@ Fangelsi was developed and exercised step by step on Parrot Linux. What has been
 - Volumes: data written to a volume survived `rebuild` and `destroy`; `volumes` reported `attached` and then `orphan`; `volume rm` removed it.
 - `rebuild` replacing the filesystem and restarting the jail.
 - Automatic restart by the supervisor after the jail's PID 1 was killed with `kill -9`.
+- Rust self-test (all 25 checks): create and start, links, LAN blocking, internet access, non-root service user, read-only root and writable `/tmp`, seccomp `strict` with `NoNewPrivs`, volume mount, destroy, orphan and `volume rm`.
 - Seccomp: with `strict`, `unshare -U` failed with `Operation not permitted` inside the jail and succeeded with `off`; `/proc/PID/status` showed `Seccomp: 2`, `Seccomp_filters: 1`, `NoNewPrivs: 1` for `default`.
 
-Written but **not yet separately verified** on a real machine (treat as untested until you try them): read-only root and `tmpfs` mounts, `cmd:` and failing-health restarts, `clone`, `edit`, `push` into a running jail, the systemd and OpenRC service installers, `autostart`/`boot`, aarch64 seccomp numbers, and the `console NAME USER` shell.
+Written but **not yet separately verified** on a real machine (treat as untested until you try them): `tmpfs` mounts, `cmd:` and failing-health restarts, `clone`, `edit`, `push` into a running jail, the systemd and OpenRC service installers, `autostart`/`boot`, aarch64 seccomp numbers, and the `console NAME USER` shell.
 
 ### A self-test you can run
 
@@ -1493,6 +1531,7 @@ sudo ./fangelsi destroy a ; sudo ./fangelsi destroy b
 
 Planned or under consideration, in rough priority order:
 
+0. Replace the remaining external programs (`unshare`, `nsenter`, `setpriv`, `tar`, `cp`, `chown`, `pgrep`) with direct system calls, removing the generated `inner.sh` and the util-linux 2.38 requirement.
 1. `logs -f` (follow), log rotation for `jail.log`.
 2. `prune`: find and remove orphaned volumes, stale `root.old`, leftover veth devices, namespaces and cgroups.
 3. A `status` command (bridge, firewall chains, supervisor, counts).
@@ -1534,5 +1573,6 @@ Planned or under consideration, in rough priority order:
 ---
 
 ## License and contributing
+MIT
 
-Choose and add a license file for your project before publishing (MIT, BSD-2-Clause or ISC are common choices for small tools). When reporting a problem, include the output of `fangelsi doctor`, `fangelsi info NAME`, `fangelsi logs NAME`, your kernel version (`uname -r`) and util-linux version (`unshare --version`).
+As the project owner, If you prefer a different name, Choose and do ndot forget to mention my project name `fangelsi`, and add a license file for your project before publishing (MIT, BSD-2-Clause or ISC are common choices for small tools). When reporting a problem, include the output of `fangelsi doctor`, `fangelsi info NAME`, `fangelsi logs NAME`, your kernel version (`uname -r`) and util-linux version (`unshare --version`).
